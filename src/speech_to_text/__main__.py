@@ -183,8 +183,7 @@ def self_test(model: str | None = None, audio_files: list[str] | None = None, me
         transcriber.load()
         for path in audio_files or []:
             audio = load_wav(Path(path))
-            language = transcriber.detect_language(audio)
-            text = transcriber.transcribe(audio, language, whisper_prompt(language))
+            language, text = transcriber.detect_and_transcribe(audio, whisper_prompt)
             print(f"{Path(path).name}: [{language}] {text}")
             if not text:
                 sys.exit(f"self-test: no text transcribed from {path}")

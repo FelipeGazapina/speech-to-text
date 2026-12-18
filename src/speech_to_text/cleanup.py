@@ -67,6 +67,81 @@ def _looks_like_code(word: str) -> bool:
     return bool(re.search(r"[A-Z_./\-]", word[1:])) or word.startswith("-")
 
 
+_SHORT_PHRASE_MAX_WORDS = 10
+_SHORT_CLEANUP_TIMEOUT = 6.0
+# Signals that a short phrase still benefits from the LLM cleanup pass:
+# verbal fillers, self-corrections, or spoken code/formatting commands (EN + PT).
+_LLM_TRIGGER_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"like|you\s+know|i\s+mean|i\s+meant|sort\s+of|kind\s+of|basically|literally|"
+    r"tipo|n[eé]|ent[aã]o\s+assim|meio\s+que|sei\s+l[aá]|"
+    r"no\s+wait|wait|scratch\s+that|actually|make\s+that|sorry|never\s*mind|or\s+rather|"
+    r"n[aã]o\s*,?\s*pera|pera|espera|quer\s+dizer|na\s+verdade|digo|esquece|corrigindo|"
+    r"camel|snake|pascal|kebab|constant|all\s+caps|upper\s*case|lower\s*case|"
+    r"new\s*line|new\s+paragraph|bullet|nova\s+linha|novo\s+par[aá]grafo|pr[oó]ximo\s+item|"
+    r"dot|slash|dash|hyphen|underscore|equals|colon|semicolon|backtick|bracket|brace|paren|"
+    r"ponto|barra|tra[cç]o|h[ií]fen|igual|dois\s+pontos|point|version|vers[aã]o"
+    r")(?!\w)",
+    re.IGNORECASE,
+)
+_STUTTER_RE = re.compile(r"\b(\w+)\s+\1\b", re.IGNORECASE)
+
+
+def needs_llm_cleanup(
+    text: str,
+    *,
+    vocabulary: list[str] | None = None,
+    corrections: list[tuple[str, str]] | None = None,
+) -> bool:
+    """Whether `text` is worth a round-trip to the local LLM.
+
+    Short phrases that Whisper already capitalized and punctuated cleanly — with no fillers,
+    self-corrections, spoken code commands, stutters, or unapplied learned hints — can skip
+    the ~1,500-token Ollama call and paste immediately.
+    """
+    words = text.split()
+    if not words:
+        return False
+    if len(words) > _SHORT_PHRASE_MAX_WORDS:
+        return True
+    first = words[0]
+    if not (first[0].isupper() or first[0].isdigit() or _looks_like_code(first)):
+        return True
+    if text[-1] not in ".!?:;":
+        return True
+    if "..." in text or "--" in text or "—" in text:
+        return True
+    if _STUTTER_RE.search(text) or _LLM_TRIGGER_RE.search(text):
+        return True
+    for wrong, _right in corrections or ():
+        if wrong and re.search(rf"(?<!\w){re.escape(wrong)}(?!\w)", text, re.IGNORECASE):
+            return True
+    for term in vocabulary or ():
+        if not term:
+            continue
+        match = re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.IGNORECASE)
+        if match and match.group(0) != term:
+            return True
+        # Spoken form of camelCase/snake_case terms (e.g. "fetch user" for "fetchUser").
+        spaced = _spoken_identifier(term)
+        if spaced and spaced != term.lower() and re.search(rf"(?<!\w){re.escape(spaced)}(?!\w)", text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _spoken_identifier(term: str) -> str:
+    if "_" in term:
+        return re.sub(r"_+", " ", term).strip().lower()
+    if re.search(r"[a-z][A-Z]", term):
+        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", term).lower()
+    return ""
+
+
+def _max_cleanup_tokens(text: str) -> int:
+    """Cap Ollama generation so a runaway answer on a short phrase can't stall for the full timeout."""
+    return max(80, len(text) + 48)
+
+
 class LLMCleaner:
     def __init__(self, config: CleanupConfig):
         self.config = config
@@ -149,11 +224,12 @@ class LLMCleaner:
             "messages": messages,
             "stream": False,
             "keep_alive": "30m",
-            "options": {"temperature": 0},
+            "options": {"temperature": 0, "num_predict": _max_cleanup_tokens(text)},
         }
+        timeout = min(self.config.timeout, _SHORT_CLEANUP_TIMEOUT) if len(text) <= 120 else self.config.timeout
         started = time.monotonic()
         try:
-            response = self._post(payload)
+            response = self._post(payload, timeout=timeout)
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log.warning("Cleanup model failed (%s); pasting raw transcript", exc)
             self._reachable = None
@@ -165,13 +241,13 @@ class LLMCleaner:
             return None
         return cleaned
 
-    def _post(self, payload: dict) -> dict:
+    def _post(self, payload: dict, timeout: float | None = None) -> dict:
         request = urllib.request.Request(
             f"{self.config.ollama_url}/api/chat",
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=self.config.timeout) as response:
+        with urllib.request.urlopen(request, timeout=self.config.timeout if timeout is None else timeout) as response:
             return json.loads(response.read())
 
 

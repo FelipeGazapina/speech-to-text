@@ -88,6 +88,8 @@ def play_sound(name: str) -> None:
 
 def level_bar(rms: float) -> str:
     """One glyph for how loud the audio is: silence at -50 dB, loud speech at -14 dB."""
+    if not np.isfinite(rms):
+        rms = 0.0
     db = 20 * np.log10(max(rms, 1e-6))
     index = int((db + 50) / 36 * (len(LEVEL_BARS) - 1))
     return LEVEL_BARS[max(0, min(len(LEVEL_BARS) - 1, index))]
@@ -304,6 +306,8 @@ class SpeechToTextApp(rumps.App):
                 play_sound("Basso")
             return
         self.recording_started = time.monotonic()
+        if hasattr(self, "transcriber"):
+            self.transcriber.warm()
         log.info("Recording started")
         if self.config.sounds:
             play_sound("Tink")

@@ -4,7 +4,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from speech_to_text.cleanup import LLMCleaner, basic_cleanup, is_plausible_cleanup, strip_model_output
+from speech_to_text.cleanup import (
+    LLMCleaner,
+    basic_cleanup,
+    is_plausible_cleanup,
+    needs_llm_cleanup,
+    strip_model_output,
+)
 from speech_to_text.config import CleanupConfig
 
 
@@ -52,6 +58,42 @@ def test_plausibility_guard_rejects_answers():
     assert not is_plausible_cleanup(raw, "")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Sounds good.",
+        "Beleza, pode mandar.",
+        "Ship it!",
+        "Check the API response.",
+        "Sim, concordo.",
+    ],
+)
+def test_needs_llm_cleanup_skips_clean_short_phrases(text):
+    assert not needs_llm_cleanup(text, vocabulary=["API", "GitHub"])
+
+
+@pytest.mark.parametrize(
+    "text, kwargs",
+    [
+        ("Roda o kubectl apply", {}),  # missing terminal punctuation
+        ("sounds good.", {}),  # lowercase start
+        ("Tipo, vamos fazer o deploy.", {}),  # PT filler
+        ("So like we should ship it.", {}),  # EN filler
+        ("Deploy na sexta, não pera, na quinta.", {}),  # self-correction
+        ("Ship Tuesday, no wait, Wednesday.", {}),  # self-correction
+        ("Put it in utils dot ts.", {}),  # spoken code punctuation
+        ("Rename to snake case max retry.", {}),  # spoken casing command
+        ("The the build failed.", {}),  # stutter
+        ("Push to github.", {"vocabulary": ["GitHub"]}),  # casing mismatch
+        ("Call fetch user now.", {"vocabulary": ["fetchUser"]}),  # spoken camelCase
+        ("Push to get hub.", {"corrections": [("get hub", "GitHub")]}),  # learned hint
+        ("One two three four five six seven eight nine ten eleven.", {}),  # longer than short threshold
+    ],
+)
+def test_needs_llm_cleanup_triggers_when_cleanup_adds_value(text, kwargs):
+    assert needs_llm_cleanup(text, **kwargs)
+
+
 class _FakeOllama(BaseHTTPRequestHandler):
     reply = "Cleaned text."
     last_payload: dict = {}
@@ -85,6 +127,7 @@ def test_llm_cleaner_round_trip(ollama):
     assert cleaner.clean("cleaned text um") == "Cleaned text."
     payload = _FakeOllama.last_payload
     assert payload["stream"] is False
+    assert payload["options"]["num_predict"] == 80
     assert payload["messages"][0]["role"] == "system"
     assert "Acme" in payload["messages"][0]["content"]
     assert "cleaned text um" in payload["messages"][-1]["content"]

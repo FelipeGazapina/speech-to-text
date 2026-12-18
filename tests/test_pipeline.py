@@ -109,6 +109,31 @@ def test_wav_round_trip(tmp_path):
     assert np.allclose(load_wav(tmp_path / "a.wav"), audio, atol=1e-4)
 
 
+def test_clean_short_phrase_skips_llm_cleanup(store):
+    cleaner = FakeCleaner("should not be called")
+    outcome = make_pipeline(store, FakeTranscriber("Beleza, pode mandar.", "pt"), cleaner).process(speech())
+    assert outcome.text == "Beleza, pode mandar."
+    assert cleaner.calls == []
+
+
+def test_pipeline_uses_detect_and_transcribe_when_available(store):
+    class SinglePassTranscriber:
+        def __init__(self):
+            self.calls = []
+
+        def detect_and_transcribe(self, audio, prompt_for_language):
+            self.calls.append((len(audio), prompt_for_language("en")))
+            return "en", "Ship it."
+
+    transcriber = SinglePassTranscriber()
+    padded = np.concatenate([np.zeros(32_000, dtype=np.float32), speech(), np.zeros(32_000, dtype=np.float32)])
+    outcome = make_pipeline(store, transcriber).process(padded)
+    assert outcome.text == "Ship it."
+    assert len(transcriber.calls) == 1
+    assert transcriber.calls[0][0] < len(padded)  # leading/trailing silence trimmed before Whisper
+    assert transcriber.calls[0][1].startswith("A software engineer")
+
+
 # --- the app's paste step, with rumps stubbed out ---
 
 

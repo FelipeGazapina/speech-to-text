@@ -19,12 +19,12 @@ from typing import Callable
 
 import numpy as np
 
-from .cleanup import LLMCleaner, apply_replacements, basic_cleanup
+from .cleanup import LLMCleaner, apply_replacements, basic_cleanup, needs_llm_cleanup
 from .config import Config
 from .history import HistoryStore
 from .learning import Profile, build_profile
-from .prompts import whisper_prompt
-from .recorder import is_silent
+from .prompts import DEV_VOCABULARY, whisper_prompt
+from .recorder import is_silent, trim_silence
 from .transcriber import SAMPLE_RATE, Transcriber
 
 log = logging.getLogger(__name__)
@@ -149,25 +149,32 @@ class Pipeline:
         # Your explicit replacements win over learned ones.
         replacements = {**profile.replacements, **self.config.replacements}
 
+        trimmed = trim_silence(audio)
+        prompt_for_language = lambda lang: whisper_prompt(lang, vocabulary, profile.recent_text.get(lang or "", ""))
         started = time.monotonic()
-        language = self.transcriber.detect_language(audio)
-        prompt = whisper_prompt(language, vocabulary, profile.recent_text.get(language or "", ""))
-        raw = self.transcriber.transcribe(audio, language, prompt)
+        if hasattr(self.transcriber, "detect_and_transcribe"):
+            language, raw = self.transcriber.detect_and_transcribe(trimmed, prompt_for_language)
+        else:
+            language = self.transcriber.detect_language(trimmed)
+            raw = self.transcriber.transcribe(trimmed, language, prompt_for_language(language))
         transcribe_seconds = time.monotonic() - started
         log.info("Whisper [%s]: %r", language, raw)
 
         text = basic_cleanup(raw, replacements, language)
         cleaned, cleanup_seconds = None, None
         if text and self.cleanup_enabled():
-            started = time.monotonic()
-            cleaned = self.cleaner.clean(
-                text,
-                language=language,
-                vocabulary=profile.vocabulary,
-                corrections=profile.corrections,
-                examples=profile.examples,
-            )
-            cleanup_seconds = time.monotonic() - started
+            if needs_llm_cleanup(text, vocabulary=[*vocabulary, *DEV_VOCABULARY], corrections=profile.corrections):
+                started = time.monotonic()
+                cleaned = self.cleaner.clean(
+                    text,
+                    language=language,
+                    vocabulary=profile.vocabulary,
+                    corrections=profile.corrections,
+                    examples=profile.examples,
+                )
+                cleanup_seconds = time.monotonic() - started
+            else:
+                log.info("Skipping LLM cleanup for already-clean short phrase")
         final = apply_replacements(cleaned, replacements) if cleaned else text
         return Transcript(raw, final, language, transcribe_seconds, cleanup_seconds, cleaned is not None)
 

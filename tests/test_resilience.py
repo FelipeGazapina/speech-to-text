@@ -172,6 +172,148 @@ def test_a_hung_transcription_times_out_and_the_next_one_works(monkeypatch):
     assert transcriber.timeouts == 0
 
 
+def test_transient_transcription_error_reloads_model_and_succeeds():
+    class FlakyTranscriber(Transcriber):
+        def __init__(self):
+            super().__init__(TranscriptionConfig(backend="faster-whisper", model="tiny", languages=["en"], unload_after_minutes=0))
+            self.loads = 0
+            self.calls = []
+
+        def _load(self):
+            self.loads += 1
+            self._model = object()
+
+        def _run(self, audio, language, prompt):
+            self.calls.append(prompt)
+            if len(self.calls) == 1:
+                raise RuntimeError("Metal command buffer failed")
+            return "recovered cleanly"
+
+    transcriber = FlakyTranscriber()
+    audio = np.ones(SAMPLE_RATE, dtype=np.float32) * 0.1
+    assert transcriber.transcribe(audio, "en", "prompt") == "recovered cleanly"
+    assert transcriber.loads == 1
+    assert transcriber.calls == ["prompt", None]  # retried once without the prompt
+
+
+def test_failed_initial_load_reloads_on_next_transcription():
+    class RecoveringLoadTranscriber(Transcriber):
+        def __init__(self):
+            super().__init__(TranscriptionConfig(backend="faster-whisper", model="tiny", languages=["en"], unload_after_minutes=0))
+            self.attempts = 0
+
+        def _load(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("transient startup error")
+            self._model = object()
+
+        def _run(self, audio, language, prompt):
+            assert self._model is not None
+            return "works now"
+
+    transcriber = RecoveringLoadTranscriber()
+    with pytest.raises(RuntimeError, match="transient startup error"):
+        transcriber.load()
+    assert transcriber._reload_needed is True
+    assert transcriber.transcribe(np.ones(SAMPLE_RATE, dtype=np.float32) * 0.1, "en", None) == "works now"
+    assert transcriber.attempts == 2
+
+
+# --- memory: the model leaves when nobody dictates ---
+
+
+class CountingTranscriber(Transcriber):
+    def __init__(self, unload_after_minutes):
+        super().__init__(
+            TranscriptionConfig(backend="faster-whisper", model="tiny", languages=["en"], unload_after_minutes=unload_after_minutes)
+        )
+        self.loads = 0
+
+    def _load(self):
+        self.loads += 1
+        self._model = object()
+
+    def _run(self, audio, language, prompt):
+        return "hi"
+
+
+def wait_for_model_thread(transcriber):
+    transcriber._model_thread.submit(lambda: None).result()
+
+
+def test_the_model_is_unloaded_after_idling_and_reloaded_by_the_next_dictation():
+    transcriber = CountingTranscriber(unload_after_minutes=0.3 / 60)
+    audio = np.zeros(SAMPLE_RATE, dtype=np.float32)
+    transcriber.load()
+    assert transcriber.transcribe(audio, "en", None) == "hi" and transcriber.loads == 1
+
+    time.sleep(0.6)
+    assert transcriber._model is None
+    assert transcriber.transcribe(audio, "en", None) == "hi" and transcriber.loads == 2
+    time.sleep(0.6)
+    assert transcriber._model is None
+
+
+def test_warm_reloads_in_the_background_so_the_dictation_does_not_wait():
+    transcriber = CountingTranscriber(unload_after_minutes=0.3 / 60)
+    transcriber.load()
+    time.sleep(0.6)
+    assert transcriber._model is None
+    transcriber.warm()
+    wait_for_model_thread(transcriber)
+    assert transcriber.loads == 2
+    assert transcriber.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), "en", None) == "hi"
+    assert transcriber.loads == 2
+
+
+def test_zero_keeps_the_model_loaded():
+    transcriber = CountingTranscriber(unload_after_minutes=0)
+    transcriber.load()
+    time.sleep(0.4)
+    assert transcriber._model is not None and transcriber._idle_timer is None
+
+
+def test_mlx_scratch_buffers_are_released_after_every_call(monkeypatch):
+    cleared = []
+    mlx = types.ModuleType("mlx")
+    mlx.core = types.ModuleType("mlx.core")
+    mlx.core.clear_cache = lambda: cleared.append(True)
+    monkeypatch.setitem(sys.modules, "mlx", mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", mlx.core)
+
+    transcriber = CountingTranscriber(unload_after_minutes=0)
+    transcriber.backend = "mlx"
+    transcriber.load()
+    assert len(cleared) == 1
+    transcriber.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), "en", None)
+    assert len(cleared) == 2
+
+
+def test_portaudio_reinitializes_on_stale_device_error(monkeypatch):
+    events = []
+    module = types.ModuleType("sounddevice")
+    module.PortAudioError = type("PortAudioError", (Exception,), {})
+    reinitialized = {"done": False}
+
+    def input_stream(samplerate, channels, dtype, latency, callback=None):
+        if not reinitialized["done"]:
+            raise module.PortAudioError("stale device")
+        return FakeStream()
+
+    module.InputStream = input_stream
+    module.query_devices = lambda kind="input": {"default_samplerate": 48_000}
+    module._terminate = lambda: events.append("terminate")
+    module._initialize = lambda: (events.append("init"), reinitialized.__setitem__("done", True))
+    monkeypatch.setitem(sys.modules, "sounddevice", module)
+
+    recorder = Recorder()
+    recorder.start()
+    wait_for_audio(recorder)
+    assert events == ["terminate", "init"]
+    assert len(recorder.stop()) > 0
+
+
 # --- saving what was recorded, and telling the user after a restart ---
 
 
@@ -244,3 +386,8 @@ def test_one_broken_refresh_section_doesnt_stop_the_others(app_module):
     app._refresh(None)
     assert calls == ["alerts", "menu", "status"] * 2
     assert len(app._refresh_errors) == 2  # logged once each, not every tick
+
+
+def test_level_bar_handles_non_finite_rms(app_module):
+    assert app_module.level_bar(float("nan")) == app_module.LEVEL_BARS[0]
+    assert app_module.level_bar(float("inf")) == app_module.LEVEL_BARS[0]
